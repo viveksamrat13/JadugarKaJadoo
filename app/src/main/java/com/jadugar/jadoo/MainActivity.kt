@@ -118,7 +118,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
         setContent { MaterialTheme(colorScheme = darkColorScheme(primary = Violet, background = Bg, surface = CardC)) { Root(tick) } }
     }
-    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+    override fun onRequestPermissionsResult(code: Int, perms: Array<String>, res: IntArray) {
         super.onRequestPermissionsResult(code, perms, res)
         if (code == 2 && Store.p(this).getBoolean("ok", false)) { stopService(Intent(this, MonitorService::class.java)); startForegroundService(Intent(this, MonitorService::class.java)) }
     }
