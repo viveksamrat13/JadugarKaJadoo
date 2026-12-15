@@ -11,14 +11,16 @@ data class Entry(val time: String, val type: String, val detail: String)
 object Store {
     private val fmt = SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault())
     fun p(c: Context): SharedPreferences = c.getSharedPreferences("j", 0)
+    fun dir(c: Context): File = c.getExternalFilesDir(null) ?: c.filesDir
+    fun path(c: Context): String = File(dir(c), "log.txt").absolutePath
 
     @Synchronized
     fun log(c: Context, type: String, d: String = "", t: Long = System.currentTimeMillis()) {
-        File(c.filesDir, "log.txt").appendText("$t|$type|${d.replace("\n", " ")}\n")
+        File(dir(c), "log.txt").appendText("$t|$type|${d.replace("\n", " ")}\n")
     }
 
     fun logs(c: Context): List<Entry> {
-        val f = File(c.filesDir, "log.txt")
+        val f = File(dir(c), "log.txt")
         if (!f.exists()) return emptyList()
         return f.readLines().takeLast(400).reversed().mapNotNull {
             val s = it.split("|", limit = 3)
