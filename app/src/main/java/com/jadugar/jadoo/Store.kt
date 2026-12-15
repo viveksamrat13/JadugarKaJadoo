@@ -6,7 +6,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 
-data class Entry(val time: String, val type: String, val detail: String)
+data class Entry(val time: String, val type: String, val detail: String, val ts: Long = 0L)
 
 object Store {
     private val fmt = SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault())
@@ -19,12 +19,13 @@ object Store {
         File(dir(c), "log.txt").appendText("$t|$type|${d.replace("\n", " ")}\n")
     }
 
+    /** All saved events, newest first. The log file is append-only and never trimmed. */
     fun logs(c: Context): List<Entry> {
         val f = File(dir(c), "log.txt")
         if (!f.exists()) return emptyList()
-        return f.readLines().takeLast(400).reversed().mapNotNull {
-            val s = it.split("|", limit = 3)
-            if (s.size == 3) Entry(fmt.format(Date(s[0].toLong())), s[1], s[2]) else null
+        return f.readLines().asReversed().mapNotNull {
+            val s = it.split("|", limit = 3); val t = s.getOrNull(0)?.toLongOrNull()
+            if (s.size == 3 && t != null) Entry(fmt.format(Date(t)), s[1], s[2], t) else null
         }
     }
 

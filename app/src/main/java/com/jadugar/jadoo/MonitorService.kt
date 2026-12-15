@@ -6,13 +6,21 @@ import android.app.usage.UsageStatsManager
 import android.content.*
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.Manifest
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.*
+import java.util.Locale
 import android.provider.Settings
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import java.util.Date
 import kotlin.math.abs
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
-        Store.log(c, "PHONE_BOOT", "Phone started")
         if (Store.p(c).getBoolean("ok", false)) c.startForegroundService(Intent(c, MonitorService::class.java))
     }
 }
@@ -21,6 +29,41 @@ class MonitorService : Service() {
     private val h = Handler(Looper.getMainLooper())
     private var last = System.currentTimeMillis()
     private var adb = -1
+    private var n = 0
+    private var lastPct = -1; private var lastChg = false; private var lowF = false; private var critF = false
+    private fun battery() {
+        val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return
+        val lv = i.getIntExtra("level", -1); if (lv < 0) return
+        val pct = lv * 100 / i.getIntExtra("scale", 100); val chg = i.getIntExtra("plugged", 0) != 0
+        Store.p(this).edit().putInt("lastPct", pct).apply()
+        if (pct != lastPct || chg != lastChg) { Store.log(this, "BATTERY", "$pct%" + if (chg) " ⚡" else ""); lastPct = pct; lastChg = chg }
+        if (pct <= 15 && !chg && !lowF) { Store.log(this, "BATTERY_LOW", "$pct% (low)"); lowF = true }
+        if (pct <= 5 && !chg && !critF) { Store.log(this, "BATTERY_CRITICAL", "$pct% (about to die)"); critF = true }
+        if (chg || pct > 20) lowF = false
+        if (chg || pct > 10) critF = false
+    }
+    private val seen = HashMap<String, String>()
+    /** Logs the first value, and every later change as "old -> new" (remembered across restarts). */
+    private fun watch(k: String, v: String) {
+        val p = Store.p(this); val old = p.getString("w_$k", null)
+        if (old != v) { Store.log(this, k, if (old == null) v else "$old -> $v"); p.edit().putString("w_$k", v).apply() }
+    }
+    private var locOn = false; private var lastLoc = 0L
+    private val ll = object : LocationListener {
+        override fun onLocationChanged(l: Location) {
+            val t = System.currentTimeMillis(); if (t - lastLoc < 55000) return; lastLoc = t
+            Store.log(this@MonitorService, "LOCATION", String.format(Locale.US, "%.5f,%.5f ±%dm (%s)", l.latitude, l.longitude, l.accuracy.toInt(), l.provider))
+        }
+        override fun onProviderEnabled(provider: String) { Store.log(this@MonitorService, "LOCATION_SETTING", "$provider ON") }
+        override fun onProviderDisabled(provider: String) { Store.log(this@MonitorService, "LOCATION_SETTING", "$provider OFF") }
+        @Deprecated("old API") override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+    }
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun startLocation() {
+        if (locOn || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
+        val lm = getSystemService(LocationManager::class.java)
+        try { for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) if (lm.allProviders.contains(p)) lm.requestLocationUpdates(p, 60000L, 0f, ll, Looper.getMainLooper()); locOn = true } catch (e: Exception) { }
+    }
 
     private val rx = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
@@ -29,11 +72,13 @@ class MonitorService : Service() {
             when (i.action) {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> Store.log(c, "USB_ATTACHED", "${d?.productName ?: d?.deviceName} (vid ${d?.vendorId}, pid ${d?.productId})")
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> Store.log(c, "USB_DETACHED", d?.deviceName ?: "")
-                Intent.ACTION_POWER_CONNECTED -> Store.log(c, "POWER_CONNECTED", plug(c))
-                Intent.ACTION_POWER_DISCONNECTED -> Store.log(c, "POWER_DISCONNECTED")
+                Intent.ACTION_POWER_CONNECTED -> Store.log(c, "POWER_CONNECTED", "${plug(c)} at ${pct(c)}%")
+                Intent.ACTION_POWER_DISCONNECTED -> Store.log(c, "POWER_DISCONNECTED", "at ${pct(c)}%")
             }
         }
     }
+
+    private fun pct(c: Context): Int { val i = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)); return (i?.getIntExtra("level", 0) ?: 0) * 100 / (i?.getIntExtra("scale", 100) ?: 100) }
 
     private fun plug(c: Context) = when (c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.getIntExtra("plugged", 0)) {
         1 -> "AC charger"; 2 -> "USB (PC or charger)"; 4 -> "Wireless"; else -> "unknown"
@@ -45,8 +90,15 @@ class MonitorService : Service() {
         nm.createNotificationChannel(NotificationChannel("m", "Monitoring", NotificationManager.IMPORTANCE_LOW))
         val n = Notification.Builder(this, "m").setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle("Jadugar ka Jadoo").setContentText("Fair-play monitoring is active").setOngoing(true).build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
+        if (Build.VERSION.SDK_INT >= 34) {
+            var t = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) t = t or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            startForeground(1, n, t)
+        } else startForeground(1, n)
         checkPreviousRun()
+        watch("KERNEL", kernel())
+        watch("SYSTEM_BUILD", "${Build.VERSION.INCREMENTAL} · patch ${Build.VERSION.SECURITY_PATCH} · bootloader ${Build.BOOTLOADER}")
+        watch("VERIFIED_BOOT", prop("ro.boot.verifiedbootstate").ifBlank { "unknown" })
         Store.log(this, "APP_STARTED", "Monitoring started")
         registerReceiver(rx, IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -61,7 +113,9 @@ class MonitorService : Service() {
         val p = Store.p(this); val now = System.currentTimeMillis()
         val hb = p.getLong("hb", 0)
         val boot = now - SystemClock.elapsedRealtime(); val ob = p.getLong("boot", 0)
-        if (ob != 0L && abs(boot - ob) > 60000) Store.log(this, "PHONE_REBOOT", "Restart detected")
+        val cnt = Settings.Global.getInt(contentResolver, "boot_count", -1); val lp = p.getInt("lastPct", -1)
+        if (ob == 0L) Store.log(this, "PHONE_LAST_RESTART", "Last restart before monitoring began: ${df.format(Date(boot))} (boot #$cnt)")
+        else if (abs(boot - ob) > 60000) Store.log(this, "PHONE_REBOOT", "Restarted at ${df.format(Date(boot))} (boot #$cnt)." + (if (hb > 0) " Last seen running ${tf.format(Date(hb))}." else "") + (if (lp >= 0) " Battery before restart: $lp%" + (if (lp <= 3) " - battery probably died." else ".") else ""))
         p.edit().putLong("boot", boot).apply()
         if (hb > 0 && now - hb > 45000) {
             val why = getSystemService(ActivityManager::class.java).getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull()
@@ -74,12 +128,12 @@ class MonitorService : Service() {
         val now = System.currentTimeMillis()
         Store.p(this).edit().putLong("hb", now).apply()
         Store.scan(this)
+        battery()
         val a = Settings.Global.getInt(contentResolver, Settings.Global.ADB_ENABLED, 0)
-        if (a != adb) { Store.log(this, "USB_DEBUGGING", if (a == 1) "ON" else "OFF"); adb = a }
+        watch("USB_DEBUGGING", if (a == 1) "ON" else "OFF")
         val ev = getSystemService(UsageStatsManager::class.java).queryEvents(last, now); val e = UsageEvents.Event()
         while (ev.hasNextEvent()) {
             ev.getNextEvent(e)
-            if (e.packageName == packageName) continue
             when (e.eventType) {
                 UsageEvents.Event.ACTIVITY_RESUMED -> Store.log(this, "APP_OPENED", Store.label(this, e.packageName), e.timeStamp)
                 UsageEvents.Event.ACTIVITY_PAUSED -> Store.log(this, "APP_CLOSED", Store.label(this, e.packageName), e.timeStamp)
@@ -87,11 +141,21 @@ class MonitorService : Service() {
                 UsageEvents.Event.SCREEN_NON_INTERACTIVE -> Store.log(this, "SCREEN_OFF", "", e.timeStamp)
             }
         }
+        watch("ROOT", if (isRooted()) "DETECTED" else "not detected")
+        watch("DEV_OPTIONS", if (Settings.Global.getInt(contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1) "ON" else "OFF")
+        val cm = getSystemService(ConnectivityManager::class.java)
+        watch("VPN", if (cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) "ON" else "OFF")
+        watch("ACCESSIBILITY", (Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "").split(":").count { it.isNotBlank() }.toString() + " services")
+        val ni = netInfo(this); watch("NETWORK", ni.first); watch("SIM", ni.second)
+        startLocation()
+        n++
+        val beat = n % 3 == 0
+        Thread { Uploader.run(applicationContext, beat) }.start()
         last = now
-        h.postDelayed({ tick() }, 15000)
+        h.postDelayed({ tick() }, 10000)
     }
 
     override fun onStartCommand(i: Intent?, f: Int, s: Int) = START_STICKY
     override fun onBind(i: Intent?): IBinder? = null
-    override fun onDestroy() { h.removeCallbacksAndMessages(null); unregisterReceiver(rx); Store.log(this, "MONITOR_STOPPED", "Service destroyed"); super.onDestroy() }
+    override fun onDestroy() { h.removeCallbacksAndMessages(null); try { getSystemService(LocationManager::class.java).removeUpdates(ll) } catch (e: Exception) { }; unregisterReceiver(rx); Store.log(this, "MONITOR_STOPPED", "Service destroyed"); super.onDestroy() }
 }
