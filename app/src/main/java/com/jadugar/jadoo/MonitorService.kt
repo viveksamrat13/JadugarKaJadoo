@@ -13,6 +13,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.*
 import java.util.Locale
+import android.media.AudioManager
 import android.provider.Settings
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -47,6 +48,31 @@ class MonitorService : Service() {
     private fun watch(k: String, v: String) {
         val p = Store.p(this); val old = p.getString("w_$k", null)
         if (old != v) { Store.log(this, k, if (old == null) v else "$old -> $v"); p.edit().putString("w_$k", v).apply() }
+    }
+    private var callMon: CallMonitor? = null
+    private var voipStart = 0L
+    private fun startCalls() {
+        if (callMon != null || !Store.p(this).getBoolean("calls", false) || checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) return
+        callMon = CallMonitor(this).also { registerReceiver(it, IntentFilter(android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED)) }
+    }
+    private fun foreground(): String {
+        val um = getSystemService(UsageStatsManager::class.java); val now = System.currentTimeMillis()
+        val ev = um.queryEvents(now - 180000, now); val e = UsageEvents.Event(); var cur = ""
+        while (ev.hasNextEvent()) {
+            ev.getNextEvent(e)
+            if (e.eventType == UsageEvents.Event.ACTIVITY_RESUMED) cur = e.packageName
+            else if (e.eventType == UsageEvents.Event.ACTIVITY_PAUSED && e.packageName == cur) cur = ""
+        }
+        return if (cur.isBlank()) "unknown" else Store.label(this, cur)
+    }
+    /** VoIP calls (WhatsApp, Discord, Telegram) switch the phone's audio mode to IN_COMMUNICATION. */
+    private fun voipTick() {
+        if (Store.p(this).getBoolean("calls", false)) {
+            val inVoip = getSystemService(AudioManager::class.java).mode == AudioManager.MODE_IN_COMMUNICATION
+            if (inVoip && voipStart == 0L) { voipStart = System.currentTimeMillis(); Store.log(this, "VOIP_CALL_START", "Foreground app: ${foreground()}"); Uploader.now(this) }
+            else if (!inVoip && voipStart != 0L) { Store.log(this, "VOIP_CALL_END", "Lasted ${(System.currentTimeMillis() - voipStart) / 1000} s. Foreground app: ${foreground()}"); voipStart = 0L; Uploader.now(this) }
+        }
+        h.postDelayed({ voipTick() }, 2000)
     }
     private var locOn = false; private var lastLoc = 0L
     private val ll = object : LocationListener {
@@ -106,6 +132,7 @@ class MonitorService : Service() {
         })
         (getSystemService(UsbManager::class.java).deviceList.values).forEach { Store.log(this, "USB_PRESENT", it.productName ?: it.deviceName) }
         tick()
+        voipTick()
     }
 
     /** Works out why the previous run ended (force stop, crash, reboot). */
@@ -148,6 +175,9 @@ class MonitorService : Service() {
         watch("ACCESSIBILITY", (Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "").split(":").count { it.isNotBlank() }.toString() + " services")
         val ni = netInfo(this); watch("NETWORK", ni.first); watch("SIM", ni.second)
         startLocation()
+        startCalls()
+        fun g(p: String) = if (checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED) "yes" else "NO"
+        watch("PERMISSIONS", "location=${g(Manifest.permission.ACCESS_FINE_LOCATION)}, phone=${g(Manifest.permission.READ_PHONE_STATE)}, call_log=${g(Manifest.permission.READ_CALL_LOG)}, contacts=${g(Manifest.permission.READ_CONTACTS)}, call_monitoring=${if (Store.p(this).getBoolean("calls", false)) "ON" else "off"}")
         n++
         val beat = n % 3 == 0
         Thread { Uploader.run(applicationContext, beat) }.start()
@@ -157,5 +187,5 @@ class MonitorService : Service() {
 
     override fun onStartCommand(i: Intent?, f: Int, s: Int) = START_STICKY
     override fun onBind(i: Intent?): IBinder? = null
-    override fun onDestroy() { h.removeCallbacksAndMessages(null); try { getSystemService(LocationManager::class.java).removeUpdates(ll) } catch (e: Exception) { }; unregisterReceiver(rx); Store.log(this, "MONITOR_STOPPED", "Service destroyed"); super.onDestroy() }
+    override fun onDestroy() { h.removeCallbacksAndMessages(null); try { callMon?.let { unregisterReceiver(it) } } catch (e: Exception) { }; try { getSystemService(LocationManager::class.java).removeUpdates(ll) } catch (e: Exception) { }; unregisterReceiver(rx); Store.log(this, "MONITOR_STOPPED", "Service destroyed"); super.onDestroy() }
 }

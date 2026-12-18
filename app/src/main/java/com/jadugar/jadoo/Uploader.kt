@@ -11,8 +11,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object Uploader {
-    private fun row(p: String, d: String, ts: Long, t: String, det: String) =
-        JSONObject().put("player", p).put("device", d).put("ts", ts).put("type", t).put("detail", det)
+    private fun row(p: String, d: String, id: String, ts: Long, t: String, det: String) =
+        JSONObject().put("player", p).put("device", d).put("device_id", id).put("ts", ts).put("type", t).put("detail", det)
+
+    /** Upload right now in the background (used for call events). If offline, the normal 10 s retry picks it up. */
+    fun now(c: Context) { Thread { run(c, false) }.start() }
 
     /** Sends new log lines (and optionally a heartbeat) to Supabase. Unsent lines are retried next time. */
     @Synchronized
@@ -24,15 +27,16 @@ object Uploader {
         val idx = p.getInt("upIdx", 0).coerceAtMost(all.size)
         val batch = all.drop(idx).take(200)
         val player = p.getString("player", "unknown") ?: "unknown"
-        val device = "${Build.MODEL} (${Settings.Secure.getString(c.contentResolver, Settings.Secure.ANDROID_ID)})"
+        val id = Settings.Secure.getString(c.contentResolver, Settings.Secure.ANDROID_ID) ?: ""
+        val device = "${Build.MODEL} ($id)"
         val arr = JSONArray()
         batch.forEach {
             val s = it.split("|", limit = 3)
-            if (s.size == 3) arr.put(row(player, device, s[0].toLongOrNull() ?: System.currentTimeMillis(), s[1], s[2]))
+            if (s.size == 3) arr.put(row(player, device, id, s[0].toLongOrNull() ?: System.currentTimeMillis(), s[1], s[2]))
         }
         if (beat) {
             val b = (c.getSystemService(Context.BATTERY_SERVICE) as BatteryManager).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-            arr.put(row(player, device, System.currentTimeMillis(), "HEARTBEAT", "battery $b%"))
+            arr.put(row(player, device, id, System.currentTimeMillis(), "HEARTBEAT", "battery $b%"))
         }
         if (arr.length() == 0) return
         try {

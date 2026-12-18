@@ -134,7 +134,7 @@ fun Root(tick: Int) {
     var ok by remember(tick) { mutableStateOf(Store.p(c).getBoolean("ok", false)) }
     val usage = remember(tick) { hasUsage(c) }
     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF2A1458), Bg)))) {
-        if (!ok || !usage) Setup(usage) { nm -> Store.p(c).edit().putBoolean("ok", true).putString("player", nm.trim()).apply(); ok = true; c.startForegroundService(Intent(c, MonitorService::class.java)) }
+        if (!ok || !usage) Setup(usage) { nm, calls -> Store.p(c).edit().putBoolean("ok", true).putBoolean("calls", calls).putString("player", nm.trim()).apply(); ok = true; c.startForegroundService(Intent(c, MonitorService::class.java)) }
         else Home()
     }
 }
@@ -162,8 +162,9 @@ fun Stat(label: String, value: String, m: Modifier) = Column(m.clip(RoundedCorne
 }
 
 @Composable
-fun Setup(usage: Boolean, onAgree: (String) -> Unit) {
+fun Setup(usage: Boolean, onAgree: (String, Boolean) -> Unit) {
     var name by remember { mutableStateOf("") }
+    var callOk by remember { mutableStateOf(false) }
     val c = LocalContext.current
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Spacer(Modifier.height(24.dp)); Text("🎩", fontSize = 56.sp)
@@ -171,14 +172,19 @@ fun Setup(usage: Boolean, onAgree: (String) -> Unit) {
         Text("Tournament fair-play monitor", color = White.copy(.7f))
         Panel {
             Text("This app records, during the tournament:", fontWeight = FontWeight.SemiBold, color = Gold)
-            listOf("📦 Installed, new and removed apps", "▶️ Which app is open, and when", "⏱ Screen time per app", "🔌 USB devices, USB debugging, charging", "🔁 Phone restarts and app stop/start gaps", "🛡 Root, developer options, VPN checks", "☁️ Logs are sent to the tournament organizer every 10 seconds", "📍 Location (while monitoring), SIM and network", "⚙️ Kernel and system build changes")
+            listOf("📦 Installed, new and removed apps", "▶️ Which app is open, and when", "⏱ Screen time per app", "🔌 USB devices, USB debugging, charging", "🔁 Phone restarts and app stop/start gaps", "🛡 Root, developer options, VPN checks", "☁️ Logs are sent to the tournament organizer every 10 seconds", "📍 Location (while monitoring), SIM and network", "⚙️ Kernel and system build changes", "🆔 A device ID that identifies this phone")
                 .forEach { Text(it, color = White, modifier = Modifier.padding(top = 6.dp)) }
             Text("It never reads messages, photos or browsing.", color = White.copy(.6f), fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
         }
+        Panel {
+            Text("📞 Call monitoring (optional)", fontWeight = FontWeight.SemiBold, color = Gold)
+            Text("If you tick the box, the organizer receives call events (ringing, answered, missed, outgoing, ended with duration), the other person's phone number and saved contact name, and the start and end of WhatsApp, Discord or Telegram calls with the app on screen. Call audio is never recorded. You may decline by leaving it unticked.", color = White, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(callOk, { callOk = it }); Text("I agree to call monitoring", color = White) }
+        }
         OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Your player name / ID") })
         OutlinedButton({ c.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) { Text(if (usage) "✅ Usage access granted" else "1. Grant Usage Access", color = Gold) }
-        OutlinedButton({ (c as ComponentActivity).requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.READ_PHONE_STATE), 2) }, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) { Text("Allow location & phone info", color = Gold) }
-        Button({ onAgree(name) }, Modifier.fillMaxWidth().height(52.dp), enabled = usage && name.isNotBlank(), shape = RoundedCornerShape(16.dp)) { Text("2. I agree – start monitoring", fontWeight = FontWeight.Bold) }
+        OutlinedButton({ (c as ComponentActivity).requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.READ_PHONE_STATE) + (if (callOk) arrayOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.READ_CONTACTS) else emptyArray<String>()), 2) }, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) { Text("Allow location & phone info", color = Gold) }
+        Button({ onAgree(name, callOk) }, Modifier.fillMaxWidth().height(52.dp), enabled = usage && name.isNotBlank(), shape = RoundedCornerShape(16.dp)) { Text("2. I agree – start monitoring", fontWeight = FontWeight.Bold) }
     }
 }
 
@@ -282,6 +288,7 @@ fun HomeTab(d: Data) {
             KV("Accessibility services", acc.toString(), acc > 0) { show("Accessibility history", "ACCESSIBILITY") }
             KV("Apps installed (while monitoring)", d.installs.toString()) { show("Apps installed", "APP_INSTALLED") }
             KV("Apps removed (while monitoring)", d.removed.toString(), d.removed > 0) { show("Apps removed", "APP_REMOVED") }
+            KV("Call monitoring", if (Store.p(c).getBoolean("calls", false)) "ON" else "Off") { show("Call history", "CALL_RINGING", "CALL_ANSWERED", "CALL_MISSED", "CALL_OUTGOING", "CALL_ENDED", "VOIP_CALL_START", "VOIP_CALL_END") }
             KV("Sideloaded apps", d.apps.count { it.sideload }.toString(), d.apps.any { it.sideload }) { hist = "Sideloaded apps" to d.apps.filter { it.sideload }.map { "${it.name} (${it.pkg})" } }
         }
         Text("Root check looks for common signs and is not 100% certain.", color = White.copy(.5f), fontSize = 12.sp)
