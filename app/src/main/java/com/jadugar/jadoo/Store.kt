@@ -29,6 +29,13 @@ object Store {
         }
     }
 
+    /** Short ID shown to the player and stored on the server. Same after uninstall/reinstall while the app is signed with the same key (it is derived from ANDROID_ID). */
+    fun deviceCode(c: Context): String {
+        val id = android.provider.Settings.Secure.getString(c.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: "unknown"
+        val h = java.security.MessageDigest.getInstance("SHA-256").digest(("jjv1:" + id).toByteArray(Charsets.UTF_8)).joinToString("") { "%02X".format(it) }
+        return "JJ-${h.substring(0, 4)}-${h.substring(4, 8)}-${h.substring(8, 12)}"
+    }
+
     fun label(c: Context, pkg: String): String = try {
         c.packageManager.getApplicationInfo(pkg, 0).loadLabel(c.packageManager).toString()
     } catch (e: Exception) { pkg }

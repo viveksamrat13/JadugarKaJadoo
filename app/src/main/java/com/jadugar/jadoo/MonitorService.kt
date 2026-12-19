@@ -49,6 +49,56 @@ class MonitorService : Service() {
         val p = Store.p(this); val old = p.getString("w_$k", null)
         if (old != v) { Store.log(this, k, if (old == null) v else "$old -> $v"); p.edit().putString("w_$k", v).apply() }
     }
+    // ---- Location: one reading per hour plus on-demand readings. Nothing keeps running in between. ----
+    private var locBusy = false
+    private var liveNow = -1L
+    private val pendingLive = ArrayDeque<Long>()
+    private val prov = HashMap<String, Boolean>()
+    private fun canLocate() = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+        checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    private fun fmtLoc(l: Location, cached: Boolean) = String.format(Locale.US, "%.5f,%.5f ±%dm (%s%s)", l.latitude, l.longitude, l.accuracy.toInt(), l.provider,
+        if (cached) ", cached ${(System.currentTimeMillis() - l.time) / 60000} min" else "")
+    private fun doneIds() = (Store.p(this).getString("liveDone", "") ?: "").split(",").filter { it.isNotBlank() }
+    private fun markAnswered(id: Long) { Store.p(this).edit().putString("liveDone", (doneIds().takeLast(49) + id.toString()).joinToString(",")).apply() }
+    /** Logs when the player switches GPS or network location on or off (no location is read, so no indicator). */
+    private fun watchProviders() {
+        val lm = getSystemService(LocationManager::class.java)
+        for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+            val on = try { lm.isProviderEnabled(p) } catch (e: Exception) { false }
+            if (prov[p] != null && prov[p] != on) Store.log(this, "LOCATION_SETTING", "$p ${if (on) "ON" else "OFF"}")
+            prov[p] = on
+        }
+    }
+    private fun liveRequest(id: Long) {
+        if (doneIds().contains(id.toString()) || id == liveNow || pendingLive.contains(id)) return
+        pendingLive.add(id); drainLocation()
+    }
+    private fun drainLocation() {
+        if (locBusy) return
+        val id = pendingLive.removeFirstOrNull()
+        if (id != null) { runLive(id); return }
+        if (canLocate() && System.currentTimeMillis() - Store.p(this).getLong("lastHourly", 0L) >= 3600000L) runHourly()
+    }
+    private fun runLive(id: Long) {
+        locBusy = true; liveNow = id
+        if (!canLocate()) { endLive(id, "unavailable (permission denied)"); return }
+        LocationHelper.oneShot(this, listOf(LocationManager.GPS_PROVIDER to 12000L, LocationManager.NETWORK_PROVIDER to 8000L), true) { l, cached ->
+            endLive(id, if (l != null) fmtLoc(l, cached) else "unavailable (" + (if (prov.values.none { it }) "location off" else "no fix, timed out") + ")")
+        }
+    }
+    private fun endLive(id: Long, d: String) {
+        markAnswered(id); Store.log(this, "LOCATION_LIVE", "$id|$d"); Uploader.now(this)
+        liveNow = -1L; locBusy = false; drainLocation()
+    }
+    private fun runHourly() {
+        locBusy = true
+        val p = Store.p(this); p.edit().putLong("lastHourly", System.currentTimeMillis()).apply()
+        LocationHelper.oneShot(this, listOf(LocationManager.NETWORK_PROVIDER to 10000L, LocationManager.GPS_PROVIDER to 15000L), false) { l, _ ->
+            if (l != null) Store.log(this, "LOCATION", fmtLoc(l, false))
+            else p.edit().putLong("lastHourly", System.currentTimeMillis() - 3300000L).apply()
+            locBusy = false; drainLocation()
+        }
+    }
     private var callMon: CallMonitor? = null
     private var voipStart = 0L
     private fun startCalls() {
@@ -73,22 +123,6 @@ class MonitorService : Service() {
             else if (!inVoip && voipStart != 0L) { Store.log(this, "VOIP_CALL_END", "Lasted ${(System.currentTimeMillis() - voipStart) / 1000} s. Foreground app: ${foreground()}"); voipStart = 0L; Uploader.now(this) }
         }
         h.postDelayed({ voipTick() }, 2000)
-    }
-    private var locOn = false; private var lastLoc = 0L
-    private val ll = object : LocationListener {
-        override fun onLocationChanged(l: Location) {
-            val t = System.currentTimeMillis(); if (t - lastLoc < 55000) return; lastLoc = t
-            Store.log(this@MonitorService, "LOCATION", String.format(Locale.US, "%.5f,%.5f ±%dm (%s)", l.latitude, l.longitude, l.accuracy.toInt(), l.provider))
-        }
-        override fun onProviderEnabled(provider: String) { Store.log(this@MonitorService, "LOCATION_SETTING", "$provider ON") }
-        override fun onProviderDisabled(provider: String) { Store.log(this@MonitorService, "LOCATION_SETTING", "$provider OFF") }
-        @Deprecated("old API") override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-    }
-    @android.annotation.SuppressLint("MissingPermission")
-    private fun startLocation() {
-        if (locOn || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
-        val lm = getSystemService(LocationManager::class.java)
-        try { for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) if (lm.allProviders.contains(p)) lm.requestLocationUpdates(p, 60000L, 0f, ll, Looper.getMainLooper()); locOn = true } catch (e: Exception) { }
     }
 
     private val rx = object : BroadcastReceiver() {
@@ -174,18 +208,22 @@ class MonitorService : Service() {
         watch("VPN", if (cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) "ON" else "OFF")
         watch("ACCESSIBILITY", (Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "").split(":").count { it.isNotBlank() }.toString() + " services")
         val ni = netInfo(this); watch("NETWORK", ni.first); watch("SIM", ni.second)
-        startLocation()
+        watchProviders()
+        drainLocation()
         startCalls()
         fun g(p: String) = if (checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED) "yes" else "NO"
         watch("PERMISSIONS", "location=${g(Manifest.permission.ACCESS_FINE_LOCATION)}, phone=${g(Manifest.permission.READ_PHONE_STATE)}, call_log=${g(Manifest.permission.READ_CALL_LOG)}, contacts=${g(Manifest.permission.READ_CONTACTS)}, call_monitoring=${if (Store.p(this).getBoolean("calls", false)) "ON" else "off"}")
         n++
         val beat = n % 3 == 0
-        Thread { Uploader.run(applicationContext, beat) }.start()
+        Thread {
+            Uploader.run(applicationContext, beat)
+            if (beat) { val rid = Uploader.pollLocation(applicationContext); if (rid != null) h.post { liveRequest(rid) } }
+        }.start()
         last = now
         h.postDelayed({ tick() }, 10000)
     }
 
     override fun onStartCommand(i: Intent?, f: Int, s: Int) = START_STICKY
     override fun onBind(i: Intent?): IBinder? = null
-    override fun onDestroy() { h.removeCallbacksAndMessages(null); try { callMon?.let { unregisterReceiver(it) } } catch (e: Exception) { }; try { getSystemService(LocationManager::class.java).removeUpdates(ll) } catch (e: Exception) { }; unregisterReceiver(rx); Store.log(this, "MONITOR_STOPPED", "Service destroyed"); super.onDestroy() }
+    override fun onDestroy() { h.removeCallbacksAndMessages(null); try { callMon?.let { unregisterReceiver(it) } } catch (e: Exception) { }; unregisterReceiver(rx); Store.log(this, "MONITOR_STOPPED", "Service destroyed"); super.onDestroy() }
 }

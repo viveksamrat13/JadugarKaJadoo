@@ -87,19 +87,32 @@ fun netInfo(c: Context): Pair<String, String> {
     return Pair(link + (if (carrier.isNotBlank()) " · $carrier $gen" else "").trimEnd() + (if (tm.isNetworkRoaming) " (roaming)" else ""), sims)
 }
 
-fun usageOf(s: List<Sess>) = s.groupBy { it.name }.map { (k, v) -> k to v.sumOf { it.end - it.start } }.sortedByDescending { it.second }
+/** Time per app, counting only the part of each session that falls inside the window (from..now). */
+fun usageOf(s: List<Sess>, from: Long = 0L): List<Pair<String, Long>> {
+    val now = System.currentTimeMillis()
+    return s.groupBy { it.name }.map { (k, v) -> k to v.sumOf { maxOf(0L, minOf(it.end, now) - maxOf(it.start, from)) } }
+        .filter { it.second > 0 }.sortedByDescending { it.second }
+}
 
 @Suppress("DEPRECATION")
 fun load(c: Context): Data {
     val pm = c.packageManager; val um = c.getSystemService(UsageStatsManager::class.java); val now = System.currentTimeMillis()
-    val ev = um.queryEvents(now - 7 * 86400000L, now); val e = UsageEvents.Event(); val open = HashMap<String, Long>(); val out = ArrayList<Sess>(); val cache = HashMap<String, String>()
+    // Foreground time: only ONE app counts at a time, and nothing counts while the screen is off.
+    val ev = um.queryEvents(now - 7 * 86400000L, now); val e = UsageEvents.Event(); val out = ArrayList<Sess>(); val cache = HashMap<String, String>()
     fun nm(k: String) = cache.getOrPut(k) { Store.label(c, k) }
+    var cur: String? = null; var curStart = 0L
+    fun close(t: Long) { val k = cur; if (k != null && t - curStart >= 1000) out += Sess(nm(k), curStart, t, false); cur = null }
     while (ev.hasNextEvent()) {
-        ev.getNextEvent(e); val k = e.packageName
-        if (e.eventType == UsageEvents.Event.ACTIVITY_RESUMED) open[k] = e.timeStamp
-        else if (e.eventType == UsageEvents.Event.ACTIVITY_PAUSED) { val s = open.remove(k); if (s != null && e.timeStamp - s >= 1000) out += Sess(nm(k), s, e.timeStamp, false) }
+        ev.getNextEvent(e); val k = e.packageName; val t = e.timeStamp
+        when (e.eventType) {
+            UsageEvents.Event.ACTIVITY_RESUMED -> if (cur != k) { close(t); cur = k; curStart = t }
+            UsageEvents.Event.ACTIVITY_PAUSED -> if (cur == k) close(t)
+            16, 26, 27 -> close(t)   // screen off, shutdown, startup
+        }
     }
-    open.forEach { (k, s) -> out += Sess(nm(k), s, now, true) }
+    val screenOn = (c.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+    val openK = cur
+    if (openK != null && screenOn) out += Sess(nm(openK), curStart, now, true)
     val sess = out.sortedByDescending { it.start }
     val apps = pm.getInstalledApplications(0).filter { pm.getLaunchIntentForPackage(it.packageName) != null }.map {
         val sys = (it.flags and ApplicationInfo.FLAG_SYSTEM) != 0
@@ -108,7 +121,7 @@ fun load(c: Context): Data {
     }.sortedBy { it.name.lowercase() }
     val all = Store.logs(c)
     val bat = all.filter { it.type == "BATTERY" }.mapNotNull { x -> x.detail.substringBefore("%").toIntOrNull()?.let { BatPt(x.ts, it, x.detail.contains("⚡")) } }.sortedBy { it.ts }
-    return Data(all.filter { it.type != "BATTERY" && it.type != "LOCATION" }.take(1500), usageOf(sess.filter { it.end >= now - 86400000L }), sess, apps, bat, all.filter { it.type == "LOCATION" }.take(300), all.count { it.type == "APP_INSTALLED" }, all.count { it.type == "APP_REMOVED" })
+    return Data(all.filter { it.type != "BATTERY" && it.type != "LOCATION" }.take(1500), usageOf(sess, now - 86400000L), sess, apps, bat, all.filter { it.type == "LOCATION" }.take(300), all.count { it.type == "APP_INSTALLED" }, all.count { it.type == "APP_REMOVED" })
 }
 
 class MainActivity : ComponentActivity() {
@@ -172,7 +185,7 @@ fun Setup(usage: Boolean, onAgree: (String, Boolean) -> Unit) {
         Text("Tournament fair-play monitor", color = White.copy(.7f))
         Panel {
             Text("This app records, during the tournament:", fontWeight = FontWeight.SemiBold, color = Gold)
-            listOf("📦 Installed, new and removed apps", "▶️ Which app is open, and when", "⏱ Screen time per app", "🔌 USB devices, USB debugging, charging", "🔁 Phone restarts and app stop/start gaps", "🛡 Root, developer options, VPN checks", "☁️ Logs are sent to the tournament organizer every 10 seconds", "📍 Location (while monitoring), SIM and network", "⚙️ Kernel and system build changes", "🆔 A device ID that identifies this phone")
+            listOf("📦 Installed, new and removed apps", "▶️ Which app is open, and when", "⏱ Screen time per app", "🔌 USB devices, USB debugging, charging", "🔁 Phone restarts and app stop/start gaps", "🛡 Root, developer options, VPN checks", "☁️ Logs are sent to the tournament organizer every 10 seconds", "📍 Location: one reading per hour, plus a reading whenever the organizer requests one (your phone shows its location indicator briefly), SIM and network", "⚙️ Kernel and system build changes", "🆔 A device ID that identifies this phone")
                 .forEach { Text(it, color = White, modifier = Modifier.padding(top = 6.dp)) }
             Text("It never reads messages, photos or browsing.", color = White.copy(.6f), fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
         }
@@ -182,6 +195,7 @@ fun Setup(usage: Boolean, onAgree: (String, Boolean) -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(callOk, { callOk = it }); Text("I agree to call monitoring", color = White) }
         }
         OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Your player name / ID") })
+        if (name.isNotBlank()) Text("Your Device ID: ${Store.deviceCode(c)}", color = Gold, fontWeight = FontWeight.SemiBold)
         OutlinedButton({ c.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) { Text(if (usage) "✅ Usage access granted" else "1. Grant Usage Access", color = Gold) }
         OutlinedButton({ (c as ComponentActivity).requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.READ_PHONE_STATE) + (if (callOk) arrayOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.READ_CONTACTS) else emptyArray<String>()), 2) }, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) { Text("Allow location & phone info", color = Gold) }
         Button({ onAgree(name, callOk) }, Modifier.fillMaxWidth().height(52.dp), enabled = usage && name.isNotBlank(), shape = RoundedCornerShape(16.dp)) { Text("2. I agree – start monitoring", fontWeight = FontWeight.Bold) }
@@ -236,6 +250,12 @@ fun HomeTab(d: Data) {
             Box(Modifier.size(10.dp).clip(CircleShape).background(Green)); Spacer(Modifier.width(8.dp)); Text("Monitoring active", color = White, fontWeight = FontWeight.SemiBold)
         }
         Panel {
+            Text("Your Device ID", color = White.copy(.7f), fontSize = 13.sp)
+            Text(Store.deviceCode(c), fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Gold)
+            Text("Player: ${Store.p(c).getString("player", "") ?: ""}. This ID stays the same after reinstalling the app.", color = White.copy(.6f), fontSize = 12.sp)
+            TextButton({ (c.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("device id", Store.deviceCode(c))) }) { Text("Copy ID", color = Gold) }
+        }
+        Panel {
             Text("Phone running for (since last restart)", color = White.copy(.7f), fontSize = 13.sp)
             Text(uptime(now - boot), fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Gold)
             Text("Last restart: ${df.format(Date(boot))}", color = White)
@@ -270,7 +290,7 @@ fun HomeTab(d: Data) {
         Panel {
             val fine = c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
             val last = d.loc.firstOrNull()
-            KV("Permission", if (fine) "Granted" else "Not granted", !fine) { show("Location history", "LOCATION", "LOCATION_SETTING") }
+            KV("Permission", if (fine) "Granted" else "Not granted", !fine) { show("Location history", "LOCATION", "LOCATION_LIVE", "LOCATION_SETTING") }
             if (last != null) {
                 KV("Last fix", last.time); Text(last.detail, color = White, fontSize = 13.sp)
                 Button({ val q = last.detail.substringBefore(" ±"); c.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("geo:$q?q=$q"))) }, Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(14.dp)) { Text("Open in Maps") }
@@ -303,7 +323,7 @@ fun WinChips(win: Int, set: (Int) -> Unit) = Row(Modifier.padding(top = 8.dp), h
 @Composable
 fun UsageTab(d: Data, win: Int, set: (Int) -> Unit) {
     val cut = System.currentTimeMillis() - win * 3600000L
-    val u = usageOf(d.sess.filter { it.end >= cut }); val max = (u.firstOrNull()?.second ?: 1L).toFloat()
+    val u = usageOf(d.sess, cut); val max = (u.firstOrNull()?.second ?: 1L).toFloat()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item { H("📊 Apps used (rolling window)"); Text("${u.size} apps · total ${dur(u.sumOf { it.second })}", color = White.copy(.7f)); WinChips(win, set) }
         items(u) { (n, ms) ->

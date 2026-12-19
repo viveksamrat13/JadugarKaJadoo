@@ -8,7 +8,7 @@ android {
     compileSdk = 34
     defaultConfig {
         applicationId = "com.jadugar.jadoo"
-        minSdk = 26; targetSdk = 34; versionCode = 4; versionName = "1.3"
+        minSdk = 26; targetSdk = 34; versionCode = 6; versionName = "1.5"
     }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
